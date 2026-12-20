@@ -127,10 +127,10 @@ def handle_chat_step(notifier, text, session, config):
     return False
 
 def format_view_trips(config):
-    msg = "📋 **Your Active Tracking List**\n\n"
+    msg = "📋 <b>Your Active Tracking List</b>\n\n"
     recur = config.get("recurring_trips", [])
     if recur:
-        msg += "*Recurring Trips:*\n"
+        msg += "<b>Recurring Trips:</b>\n"
         for t in recur:
             time_window = t.get('time_window')
             tw_str = f"{time_window['start']}-{time_window['end']}" if time_window else "ALL"
@@ -141,11 +141,11 @@ def format_view_trips(config):
     
     onetime = config.get("one_time_trips", [])
     if onetime:
-        msg += "\n*One-Time Trips:*\n"
+        msg += "\n<b>One-Time Trips:</b>\n"
         for t in onetime:
             try:
                 disp_date = datetime.strptime(t.get('exact_date'), "%Y-%m-%d").strftime("%d-%m-%Y")
-            except:
+            except (ValueError, TypeError):
                 disp_date = t.get('exact_date')
             time_window = t.get('time_window')
             tw_str = f"{time_window['start']}-{time_window['end']}" if time_window else "ALL"
@@ -158,6 +158,12 @@ def format_view_trips(config):
         msg += "You have no active trips. Use /add_recurring or /add_onetime to start tracking."
         
     return msg
+
+def is_authorized(chat_id, config):
+    """Only the owner's chat (telegram_chat_id) plus optional allowed_chat_ids may control the bot."""
+    gs = config.get("global_settings", {})
+    allowed = {str(gs.get("telegram_chat_id", ""))} | {str(c) for c in gs.get("allowed_chat_ids", [])}
+    return chat_id in allowed and chat_id != ""
 
 def process_telegram_commands(notifier, config, state):
     last_update_id = state.get("last_update_id")
@@ -192,6 +198,9 @@ def process_telegram_commands(notifier, config, state):
         
         if not text or not chat_id:
             continue
+
+        if not is_authorized(chat_id, config):
+            continue  # ignore strangers: anyone can find a bot by username
             
         # Global override to cancel session
         if text.lower() == "/cancel":
@@ -238,7 +247,7 @@ def process_telegram_commands(notifier, config, state):
                 else:
                     notifier.send_message("❌ Train not found.")
             else:
-                notifier.send_message("❌ Usage: `/delete_trip <train_number>`")
+                notifier.send_message("❌ Usage: <code>/delete_trip &lt;train_number&gt;</code>")
                 
         elif text.startswith("/view_trips"):
             notifier.send_message(format_view_trips(config))
@@ -249,9 +258,9 @@ def process_telegram_commands(notifier, config, state):
                 val = int(parts[1])
                 config.setdefault("global_settings", {})["default_alert_threshold"] = val
                 config_changed = True
-                notifier.send_message(f"✅ Global alert threshold set to **{val}** seats.")
+                notifier.send_message(f"✅ Global alert threshold set to <b>{val}</b> seats.")
             else:
-                notifier.send_message("❌ Usage: `/set_global <number>`")
+                notifier.send_message("❌ Usage: <code>/set_global &lt;number&gt;</code>")
                 
         elif text.startswith("/set_trip"):
             parts = text.split()
@@ -266,11 +275,11 @@ def process_telegram_commands(notifier, config, state):
                             found = True
                             config_changed = True
                 if found:
-                    notifier.send_message(f"✅ Alert threshold for train {train_num} set to **{val}** seats.")
+                    notifier.send_message(f"✅ Alert threshold for train {train_num} set to <b>{val}</b> seats.")
                 else:
                     notifier.send_message(f"❌ Train {train_num} not found.")
             else:
-                notifier.send_message("❌ Usage: `/set_trip <train_number> <number>`")
+                notifier.send_message("❌ Usage: <code>/set_trip &lt;train_number&gt; &lt;number&gt;</code>")
                 
     if config_changed:
         save_json(CONFIG_PATH, config)
@@ -280,7 +289,27 @@ def process_telegram_commands(notifier, config, state):
     
     return config, state
 
+def check_interval_s(date_str, config):
+    """Near dates change fast, far dates slowly. Keeps RapidAPI usage within free-tier quotas."""
+    gs = config.get("global_settings", {})
+    try:
+        days_away = (datetime.strptime(date_str, "%Y-%m-%d").date() - datetime.now(IST).date()).days
+    except ValueError:
+        days_away = 30
+    if days_away <= 3:
+        return gs.get("near_check_minutes", 30) * 60
+    if days_away <= 14:
+        return gs.get("mid_check_minutes", 120) * 60
+    return gs.get("far_check_minutes", 720) * 60
+
 def check_trains_logic(api_client, notifier, config, state, current_time):
+    # Hard cap on API calls per cycle so a long trip list can't drain the quota.
+    budget = {"remaining": config.get("global_settings", {}).get("max_calls_per_cycle", 20)}
+    # Forget bookkeeping for dates that have passed so state.json doesn't grow forever.
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    lc = state.get("last_checked", {})
+    for k in [k for k in lc if k.split("_")[1:2] and k.split("_")[1] < today]:
+        del lc[k]
     default_threshold = config.get("global_settings", {}).get("default_alert_threshold", 30)
     
     tasks = []
@@ -311,18 +340,31 @@ def check_trains_logic(api_client, notifier, config, state, current_time):
                 if t_num and is_within_window(d_time, time_window):
                     trains_to_check.append(t_num)
                     
+        interval = check_interval_s(date_str, config)
         for t_num in trains_to_check:
             for c_type in classes:
                 state_key = f"{t_num}_{date_str}_{c_type}"
                 if current_time - state.get(state_key, 0) < 43200:
-                    continue
-                    
+                    continue  # alerted recently
+                last_checked = state.setdefault("last_checked", {})
+                if current_time - last_checked.get(state_key, 0) < interval:
+                    continue  # checked recently enough for how far away this date is
+                if budget["remaining"] <= 0:
+                    return
+                budget["remaining"] -= 1
+
                 seats = api_client.check_availability(t_num, source, destination, date_str, c_type, quota=c_quota)
-                
+                last_checked[state_key] = current_time
+
                 if seats is not None and seats <= trip_threshold:
                     notifier.send_alert(t_num, source, destination, date_str, c_type, seats)
                     state[state_key] = current_time
-                    save_json(STATE_PATH, state)
+        save_json(STATE_PATH, state)
+
+def log_crash():
+    with open(CRASH_LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(f"[{datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')}] ERROR:\n")
+        f.write(traceback.format_exc() + "\n\n")
 
 def main():
     try:
@@ -355,26 +397,28 @@ def main():
                 notifier.register_commands()
                 commands_registered = True
                 
-            state = load_json(STATE_PATH)
-            
-            # 1. Process Telegram commands interactively (blocks for up to 5s if using long-polling)
-            config, state = process_telegram_commands(notifier, config, state)
-            
-            # 2. Check trains every 5 minutes (300 seconds)
-            current_time = time.time()
-            if current_time - last_api_check >= 300:
-                clean_expired_trips(CONFIG_PATH)
-                config = load_json(CONFIG_PATH)
-                check_trains_logic(api_client, notifier, config, state, current_time)
-                last_api_check = current_time
-                
-            # Short sleep to prevent CPU spin if get_updates returns immediately (error or offset missing)
+            try:
+                state = load_json(STATE_PATH)
+
+                # 1. Process Telegram commands (long-polls up to 5s)
+                config, state = process_telegram_commands(notifier, config, state)
+
+                # 2. Check trains every 5 minutes; per-date cadence and the call budget decide what's queried
+                current_time = time.time()
+                if current_time - last_api_check >= 300:
+                    clean_expired_trips(CONFIG_PATH)
+                    config = load_json(CONFIG_PATH)
+                    check_trains_logic(api_client, notifier, config, state, current_time)
+                    last_api_check = current_time
+            except Exception:
+                # One bad response or file must not kill the daemon: log, back off, keep going.
+                log_crash()
+                time.sleep(30)
+
             time.sleep(1)
-            
-    except Exception as e:
-        with open(CRASH_LOG_PATH, "a") as f:
-            f.write(f"[{datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')}] FATAL CRASH:\n")
-            f.write(traceback.format_exc() + "\n\n")
+
+    except Exception:
+        log_crash()
 
 if __name__ == "__main__":
     main()

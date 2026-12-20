@@ -1,0 +1,16 @@
+{
+  "global_settings": {
+    "rapidapi_key": "YOUR_RAPIDAPI_KEY",
+    "rapidapi_host": "irctc1.p.rapidapi.com",
+    "telegram_bot_token": "123456:ABC-YOUR-BOT-TOKEN",
+    "telegram_chat_id": "YOUR_NUMERIC_CHAT_ID",
+    "allowed_chat_ids": [],
+    "default_alert_threshold": 30,
+    "max_calls_per_cycle": 20,
+    "near_check_minutes": 30,
+    "mid_check_minutes": 120,
+    "far_check_minutes": 720
+  },
+  "recurring_trips": [],
+  "one_time_trips": []
+}

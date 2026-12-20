@@ -12,16 +12,26 @@ def get_ist_today():
     return datetime.now(IST).date()
 
 def load_json(filepath):
-    """Loads a JSON file."""
+    """Loads a JSON file. A missing or corrupt file yields {} instead of crashing the daemon."""
     if not os.path.exists(filepath):
         return {}
-    with open(filepath, 'r') as f:
-        return json.load(f)
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        bad = filepath + ".corrupt"
+        try:
+            os.replace(filepath, bad)
+        except OSError:
+            pass
+        return {}
 
 def save_json(filepath, data):
-    """Saves data to a JSON file safely."""
-    with open(filepath, 'w') as f:
+    """Atomically saves JSON: write a temp file then rename, so a crash mid-write can't corrupt it."""
+    tmp = filepath + ".tmp"
+    with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2)
+    os.replace(tmp, filepath)
 
 def migrate_config_quota(config_path):
     """Automatically retrofits existing trips with the GN quota if missing."""
@@ -53,8 +63,8 @@ def clean_expired_trips(config_path):
             trip_date = datetime.strptime(trip["exact_date"], "%Y-%m-%d").date()
             if trip_date >= today:
                 valid_trips.append(trip)
-        except ValueError:
-            pass
+        except (ValueError, KeyError, TypeError):
+            pass  # drop malformed entries
 
     if len(valid_trips) != len(config["one_time_trips"]):
         config["one_time_trips"] = valid_trips

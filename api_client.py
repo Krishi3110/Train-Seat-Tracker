@@ -1,3 +1,4 @@
+import html
 import requests
 from datetime import datetime
 
@@ -118,23 +119,29 @@ class TelegramNotifier:
         payload = {
             "chat_id": self.chat_id,
             "text": text,
-            "parse_mode": "Markdown"
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True
         }
         try:
-            requests.post(self.api_url, json=payload, timeout=10)
+            r = requests.post(self.api_url, json=payload, timeout=10)
+            if r.status_code == 400:
+                # Formatting rejected: resend as plain text so the alert is never lost.
+                payload.pop("parse_mode", None)
+                requests.post(self.api_url, json=payload, timeout=10)
         except requests.exceptions.RequestException:
             pass
 
     def send_alert(self, train_number, source, destination, date_str, class_type, seats):
         booking_link = f"https://www.irctc.co.in/nget/train-search"
         
+        e = html.escape
         message = (
-            f"🚆 **Train Alert!**\n\n"
-            f"Train: {train_number}\n"
-            f"Route: {source} ➡️ {destination}\n"
-            f"Date: {date_str}\n"
-            f"Class: {class_type}\n"
-            f"Seats Available: **{seats}**\n\n"
+            f"🚆 <b>Train Alert!</b>\n\n"
+            f"Train: {e(str(train_number))}\n"
+            f"Route: {e(source)} ➡️ {e(destination)}\n"
+            f"Date: {e(date_str)}\n"
+            f"Class: {e(class_type)}\n"
+            f"Seats Available: <b>{seats}</b>\n\n"
             f"Book now: {booking_link}"
         )
         self.send_message(message)
